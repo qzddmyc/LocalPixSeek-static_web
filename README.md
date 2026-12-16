@@ -6,24 +6,22 @@
 
 ESM 与 IndexedDB 在 `file://` 下不可用，需要任意静态服务器打开，例如：
 
-> ```bash
-> # python
-> 
-> cd static-web
-> python -m http.server 8618 --bind 127.0.0.1
-> ```
-> 或
-> ```bash
-> # npm
-> 
-> npm install -g http-server
-> cd static-web
-> http-server -a 127.0.0.1 -p 8618
-> ```
+```bash
+# python
+
+python -m http.server 8618 --bind 127.0.0.1
+```
+或
+```bash
+# npm
+
+npm install -g http-server
+http-server -a 127.0.0.1 -p 8618
+```
 
 然后打开 <http://127.0.0.1:8618>。
 
-注意，当直接打开 html 文件使用、或是处于不安全访问（http / 非 localhost 环境），图片哈希算法会由 SHA-1 退化为 FNV-1a。
+注意，当直接打开 html 文件使用、或是处于不安全访问（http / 非 localhost 环境）时，图片哈希算法会由 SHA-1 退化为 FNV-1a。
 
 ## 目录
 ```
