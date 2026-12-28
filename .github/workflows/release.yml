@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的标签，例如 v1.0.0；不存在时创建在当前分支最新提交上'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 解析标签
+        id: meta
+        shell: bash
+        env:
+          PUSH_TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-$PUSH_TAG}"
+          case "$tag" in
+            v[0-9]*) ;;
+            *)
+              echo "::error::标签必须以 v 加版本号开头，例如 v1.0.0（当前：$tag）"
+              exit 1
+              ;;
+          esac
+          case "$tag" in
+            *-*) prerelease=true ;;
+            *)   prerelease=false ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "archive=LocalPixSeek-static_web-$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 手动触发时若标签已存在则切换到该标签，否则基于当前提交打新标签
+      - name: 对齐到目标标签
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+            git checkout --force "refs/tags/$TAG"
+            echo "已检出标签 $TAG"
+          else
+            echo "标签 $TAG 不存在，将基于 ${GITHUB_SHA} 创建"
+          fi
+
+      # 用 git archive 打包当前提交里被 Git 跟踪的文件，天然排除 .git 与本地未跟踪文件；
+      # 解压后目录内即为可直接用静态服务器启动的站点（不含 CI 配置）。
+      - name: 打包静态站点
+        shell: bash
+        run: |
+          name='${{ steps.meta.outputs.archive }}'
+          git archive --format=zip --prefix "$name/" -o "$name.zip" HEAD -- . ':(exclude).github'
+          ls -lh "$name.zip"
+
+      # 标签消息整体作为 Release 说明：git tag -a 可多次 -m，所有 -m 都会计入 %(contents)。
+      # 仅 annotated 标签可用；lightweight 标签的 %(contents) 是提交信息，容易混入无关内容。
+      - name: 提取标签说明
+        id: notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if [ "$(git cat-file -t "$TAG" 2>/dev/null)" = tag ]; then
+            git tag -l --format='%(contents)' "$TAG" > notes.raw
+          fi
+
+          msg=""
+          if [ -s notes.raw ]; then
+            msg="$(cat notes.raw)"
+            # 去掉尾部空白，避免说明末尾拖出空行
+            msg="${msg%"${msg##*[![:space:]]}"}"
+          fi
+
+          # 消息只有标签名本身（例如 -m "v1.1.0"）时视为没有说明
+          if [ -n "$msg" ] && [ "$msg" != "$TAG" ]; then
+            printf '%s\n' "$msg" > notes.md
+            echo "path=notes.md" >> "$GITHUB_OUTPUT"
+            echo "已从标签消息读取说明（$(wc -c < notes.md) 字节）"
+          else
+            rm -f notes.raw
+            echo "path=" >> "$GITHUB_OUTPUT"
+            echo "标签无说明，改用自动生成的内容"
+          fi
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.archive }}
+          path: ${{ steps.meta.outputs.archive }}.zip
+          if-no-files-found: error
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.archive }}
+          files: ${{ steps.meta.outputs.archive }}.zip
+          # 标签有正文时作为说明前置到自动生成内容之前；无正文时留空走自动生成
+          body_path: ${{ steps.notes.outputs.path }}
+          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          fail_on_unmatched_files: true
