@@ -1,5 +1,5 @@
 /**
- * 文本编码器：描述文本 → 512 维特征哈希向量 → int8 量化 → base64。
+ * 文本编码器：描述文本 → 128 维特征哈希向量 → int8 量化 → base64。
  *
  * 与图片编码器（lab3d-80d-v1）完全独立：两者不共享向量空间，
  * 所以文搜图只把「查询文字」和「图片描述」比对，图搜图仍只比图片向量。
@@ -19,7 +19,7 @@ import { quantizeVector } from './encoder.js';
 const TEXT_ENCODER_CONFIG = {
   version: 1,
   /** 特征哈希维度 */
-  dim: 512,
+  dim: 128,
   /** 中文：单字与相邻双字 */
   cjkNgram: [1, 2],
   /** 拉丁文：词内 3-gram */
@@ -41,7 +41,7 @@ const TEXT_ENCODER_CONFIG = {
 };
 
 const TEXT_DIM = TEXT_ENCODER_CONFIG.dim;
-const TEXT_ENCODER_ID = 'hash-ngram-512d-v1';
+const TEXT_ENCODER_ID = 'hash-ngram-128d-v1';
 
 /** 描述与查询文字的长度上限（字） */
 const TEXT_MAX_CHARS = 512;
