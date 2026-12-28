@@ -15,10 +15,19 @@ const TABS = ['library', 'index', 'search'];
 
 const state = {
   images: [],
+  pendingUploads: [],
+  pendingPreviewUrls: [],
+  uploading: false,
   queryFile: null,
   tab: 'library',
+  /** 当前检索方式：image 以图搜图 / text 文搜图 */
+  mode: 'image',
   /** 上一次通过校验的检索参数原文，空串表示留空、由核心取默认值 */
   searchParams: { limit: '', minScore: '' },
+  /** 文搜图参数，独立保存以免两套阈值互相污染 */
+  textParams: { limit: '', minScore: '' },
+  /** 上一次文搜图的查询文字，改完参数可以再搜一次 */
+  textQuery: '',
   searching: false,
   /** 已进入待确认状态的删除按钮，同一时刻只会有一个 */
   armed: null,
@@ -29,7 +38,9 @@ const state = {
   /** 生成请求进行中 */
   generating: false,
   /** 检索参数存在非法输入 */
-  searchInvalid: false
+  searchInvalid: false,
+  /** 文搜图参数存在非法输入 */
+  textInvalid: false
 };
 
 /* ---------------------------------------------------------------- 基础 */
@@ -165,8 +176,15 @@ const renderStatus = (status) => {
   const parts = status.index.file.split(/[\\/]/).filter(Boolean);
   $('index-file').textContent = parts.slice(-2).join('/');
   $('index-count').textContent = status.index.count;
+  $('index-text-count').textContent = `${status.text.count} / 已有描述 ${status.library.described} 张`;
   $('index-built').textContent = formatTime(status.index.builtAt);
   $('index-encoder').textContent = `${status.encoder.id} · ${status.encoder.dim} 维`;
+  $('index-text-encoder').textContent = `${status.text.encoder} · ${status.text.dim} 维`;
+
+  $('text-hint').textContent =
+    status.library.described === 0
+      ? '还没有图片填写描述，先在图库给图片写一段文字。'
+      : `${status.library.described} / ${status.library.count} 张图片有描述可被检索，按 Ctrl+Enter 开始检索。`;
 
   const note = $('index-note');
   if (!status.index.compatible && status.index.reason === 'missing') {
@@ -177,6 +195,8 @@ const renderStatus = (status) => {
     const todo = [];
     if (status.library.pending > 0) todo.push(`${status.library.pending} 张未建索引`);
     if (status.library.stale > 0) todo.push(`${status.library.stale} 张图片已改动`);
+    if (status.text.pending > 0) todo.push(`${status.text.pending} 条描述未入文本索引`);
+    if (status.text.stale > 0) todo.push(`${status.text.stale} 条描述已改动`);
     if (status.orphan.length > 0) todo.push(`${status.orphan.length} 条记录待清理`);
     note.textContent = todo.length > 0 ? `${todo.join(' · ')}，重新生成即可同步。` : '索引与图库一致。';
   }
@@ -194,6 +214,107 @@ const badgeFor = (image) => {
   if (!image.indexed) return { cls: 'is-wait', text: '待建' };
   if (image.stale) return { cls: 'is-stale', text: '需重建' };
   return { cls: 'is-ok', text: '已索引' };
+};
+
+/**
+ * 描述区：平时显示一行截断的文字（没有描述时提示"未填写"），
+ * 点「描述」切换成文本域，保存即调用 describeImage，文本索引条目同步刷新。
+ */
+const buildDescBox = (image, deleteBtn) => {
+  const box = document.createElement('div');
+  box.className = 'tile-desc';
+
+  const view = document.createElement('div');
+  view.className = 'desc-view';
+
+  const text = document.createElement('p');
+  text.className = `desc-text${image.description ? '' : ' is-empty'}`;
+  text.textContent = image.description || '未填写描述';
+  text.title = image.description || '';
+  if (image.description && image.textStale) text.classList.add('is-stale');
+
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'btn btn-mini';
+  editBtn.textContent = image.description ? '改描述' : '写描述';
+
+  const editor = document.createElement('div');
+  editor.className = 'desc-editor hidden';
+
+  const area = document.createElement('textarea');
+  area.rows = 3;
+  area.maxLength = pixseek.textEncoder.maxChars;
+  area.value = image.description ?? '';
+  area.placeholder = '描述这张图的内容，用于文搜图';
+
+  const counter = document.createElement('span');
+  counter.className = 'desc-counter';
+  const syncCounter = () => {
+    counter.textContent = `${area.value.length}/${pixseek.textEncoder.maxChars}`;
+  };
+  syncCounter();
+
+  const actions = document.createElement('div');
+  actions.className = 'desc-editor-actions';
+  actions.append(counter);
+
+  const save = document.createElement('button');
+  save.type = 'button';
+  save.className = 'btn btn-mini btn-save';
+  save.textContent = '保存';
+
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'btn btn-mini';
+  cancel.textContent = '取消';
+
+  const editorButtons = document.createElement('div');
+  editorButtons.className = 'desc-editor-buttons';
+  editorButtons.append(save, cancel);
+
+  const openEditor = () => {
+    editor.classList.remove('hidden');
+    view.classList.add('hidden');
+    area.focus();
+    area.setSelectionRange(area.value.length, area.value.length);
+  };
+  const closeEditor = () => {
+    editor.classList.add('hidden');
+    view.classList.remove('hidden');
+    area.value = image.description ?? '';
+    syncCounter();
+  };
+
+  editBtn.addEventListener('click', openEditor);
+  cancel.addEventListener('click', closeEditor);
+  area.addEventListener('input', syncCounter);
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    try {
+      const result = await pixseek.describeImage({ id: image.id, text: area.value });
+      if (!result.ok) throw new Error(result.error ?? '保存描述失败');
+      toast(
+        !result.changed
+          ? '描述没有变化'
+          : result.description
+            ? '描述已保存，生成索引后可用于文搜图'
+            : '描述已清除，生成索引后同步文本索引'
+      );
+      await refresh();
+    } catch (error) {
+      toast(error.message, 'err');
+      save.disabled = false;
+    }
+  });
+
+  actions.append(editorButtons);
+  editor.append(area, actions);
+  const viewActions = document.createElement('div');
+  viewActions.className = 'desc-view-actions';
+  viewActions.append(editBtn, deleteBtn);
+  view.append(text, viewActions);
+  box.append(view, editor);
+  return box;
 };
 
 const buildTile = (image) => {
@@ -226,17 +347,13 @@ const buildTile = (image) => {
   name.textContent = image.name;
   name.title = image.name;
 
-  const actions = document.createElement('div');
-  actions.className = 'tile-actions';
-
   const deleteBtn = document.createElement('button');
   deleteBtn.type = 'button';
   deleteBtn.className = 'btn btn-mini is-danger';
   deleteBtn.textContent = '删除';
   deleteBtn.addEventListener('click', () => armDelete(deleteBtn, image));
 
-  actions.append(deleteBtn);
-  body.append(name, meta, actions);
+  body.append(name, meta, buildDescBox(image, deleteBtn));
   tile.append(media, body);
   return tile;
 };
@@ -293,27 +410,125 @@ const removeImage = async (image) => {
 
 /* ---------------------------------------------------------------- 上传 */
 
-const uploadFiles = async (files) => {
-  const list = Array.from(files ?? []);
-  if (list.length === 0) return;
+/** 上传描述只在待上传图片存在时启用 */
+const syncDescCounter = () => {
+  const area = $('upload-desc');
+  const max = pixseek.textEncoder.maxChars;
+  const length = area.value.trim().length;
+  const label = $('desc-counter');
+  label.textContent = length === 0 ? `可选 / 上限 ${max} 字` : `${length}/${max}`;
+  area.disabled = state.pendingUploads.length === 0 || state.uploading;
+  $('upload-desc-clear').disabled = area.disabled;
+};
 
-  for (let index = 0; index < list.length; index += 1) {
-    const file = list[index];
-    try {
-      toast(`上传 ${index + 1}/${list.length}：${file.name}`);
-      const payload = await shrinkImage(file);
-      const saved = await pixseek.saveImage({
-        blob: payload,
-        name: payload.name || file.name,
-        mtimeMs: payload.lastModified || Date.now()
-      });
-      if (!saved.ok) throw new Error(saved.error ?? '保存失败');
-      toast(`${saved.name} 已上传，索引需手动生成`);
-    } catch (error) {
-      toast(`${file.name} 上传失败：${error.message}`, 'err');
-    }
+const renderPendingUploads = () => {
+  for (const url of state.pendingPreviewUrls) URL.revokeObjectURL(url);
+  state.pendingPreviewUrls = [];
+
+  const files = state.pendingUploads;
+  const section = $('pending-upload');
+  section.classList.toggle('hidden', files.length === 0);
+  $('upload-input').disabled = state.uploading;
+  $('upload-picker').classList.toggle('is-disabled', state.uploading);
+  $('upload-picker').setAttribute('aria-disabled', state.uploading ? 'true' : 'false');
+  $('pending-clear').disabled = state.uploading;
+  $('pending-submit').disabled = files.length === 0 || state.uploading;
+  $('pending-submit').textContent = state.uploading ? '上传中…' : '上传';
+  syncDescCounter();
+
+  const tiles = files.map((file, index) => {
+    const tile = document.createElement('div');
+    tile.className = 'pending-tile';
+
+    const media = document.createElement('div');
+    media.className = 'pending-media';
+    const previewUrl = URL.createObjectURL(file);
+    state.pendingPreviewUrls.push(previewUrl);
+    const image = document.createElement('img');
+    image.src = previewUrl;
+    image.alt = '';
+    media.append(image);
+
+    const meta = document.createElement('div');
+    meta.className = 'pending-file';
+    const name = document.createElement('span');
+    name.className = 'pending-name';
+    name.textContent = file.name;
+    name.title = file.name;
+    const size = document.createElement('span');
+    size.className = 'pending-size';
+    size.textContent = formatBytes(file.size);
+    meta.append(name, size);
+
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'btn btn-mini';
+    remove.textContent = '移除';
+    remove.disabled = state.uploading;
+    remove.setAttribute('aria-label', `移除 ${file.name}`);
+    remove.addEventListener('click', () => removePendingUpload(index));
+
+    tile.append(media, meta, remove);
+    return tile;
+  });
+  $('pending-grid').replaceChildren(...tiles);
+};
+
+const stageFiles = (files) => {
+  const list = Array.from(files ?? []);
+  if (list.length === 0 || state.uploading) return;
+  if (list.length > 1) {
+    toast('一次只能选择一张图片', 'err');
+    return;
   }
-  await refresh();
+  if (state.pendingUploads.length > 0) {
+    toast('请先上传或清空当前待上传图片', 'err');
+    return;
+  }
+  state.pendingUploads = list;
+  renderPendingUploads();
+};
+
+const removePendingUpload = (index) => {
+  if (state.uploading) return;
+  state.pendingUploads.splice(index, 1);
+  if (state.pendingUploads.length === 0) $('upload-desc').value = '';
+  renderPendingUploads();
+};
+
+const clearPendingUploads = () => {
+  if (state.uploading) return;
+  state.pendingUploads = [];
+  $('upload-desc').value = '';
+  renderPendingUploads();
+};
+
+const uploadPendingFiles = async () => {
+  const file = state.pendingUploads[0];
+  if (!file || state.uploading) return;
+  const description = $('upload-desc').value.trim();
+  state.uploading = true;
+  renderPendingUploads();
+
+  try {
+    const payload = await shrinkImage(file);
+    const saved = await pixseek.saveImage({
+      blob: payload,
+      name: payload.name || file.name,
+      mtimeMs: payload.lastModified || Date.now(),
+      description
+    });
+    if (!saved.ok) throw new Error(saved.error ?? '保存失败');
+    state.pendingUploads = [];
+    $('upload-desc').value = '';
+    toast(`${saved.name} 已上传`);
+  } catch (error) {
+    toast(`${file.name} 上传失败：${error.message}`, 'err');
+  } finally {
+    state.uploading = false;
+    renderPendingUploads();
+    await refresh();
+  }
 };
 
 /* ---------------------------------------------------------------- 索引 */
@@ -332,9 +547,12 @@ const dismissProgress = () => {
 
 const PHASE_TEXT = {
   scan: '扫描图库',
-  encode: '生成向量',
+  encode: '生成图片向量',
   reuse: '复用已有向量',
   skip: '跳过',
+  'text-encode': '生成文本向量',
+  'text-reuse': '复用已有文本向量',
+  'text-skip': '无描述，跳过文本索引',
   done: '完成'
 };
 
@@ -362,9 +580,9 @@ const finishIndex = (job) => {
   setProgress(
     true,
     1,
-    `完成 ${result.count} 条 · 新编码 ${result.encoded} · 复用 ${result.reused} · ${result.elapsedMs}ms`
+    `完成 ${result.count} 条图片 · ${result.textCount} 条文本 · 新编码图片 ${result.encoded} 文本 ${result.textEncoded} · 复用图片 ${result.reused} 文本 ${result.textReused} · ${result.elapsedMs}ms`
   );
-  toast(`索引完成：${result.count} 条`);
+  toast(`索引完成：${result.count} 张图片 · ${result.textCount} 条描述`);
 };
 
 const waitForIndexFinished = async () => {
@@ -499,6 +717,27 @@ const generateImage = async () => {
 
 /* ---------------------------------------------------------------- 检索 */
 
+/** 结果卡片上按命中词高亮：先转义原文本，再把命中的词包进 <mark> */
+const escapeHtml = (text) =>
+  String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+const highlightText = (text, terms) => {
+  const escaped = escapeHtml(text);
+  if (!terms || terms.length === 0) return escaped;
+  // 长的先匹配，避免短词把长词切碎；词都是纯文本，转义后仍按同样规则找
+  const patterns = terms
+    .map((term) => escapeHtml(term))
+    .filter((term) => term.length > 0)
+    .sort((left, right) => right.length - left.length);
+  const joined = patterns.join('|');
+  if (!joined) return escaped;
+  return escaped.replace(new RegExp(`(${joined})`, 'gi'), '<mark>$1</mark>');
+};
+
 const renderQueryPreview = (file) => {
   const figure = $('query-preview');
   figure.classList.remove('is-unavailable');
@@ -539,11 +778,17 @@ const describeIndexEmpty = (result) => {
   return INDEX_EMPTY_REASON[reason] ?? reason;
 };
 
-const renderResults = (result) => {
+const EMPTY_HINT = {
+  image: { title: '暂无结果', note: '选择或粘贴一张查询图开始检索' },
+  text: { title: '暂无结果', note: '输入一段文字，按图片描述检索' }
+};
+
+const renderResults = (result, mode = 'image') => {
   const grid = $('result-grid');
+  const hint = EMPTY_HINT[mode] ?? EMPTY_HINT.image;
 
   if (!result) {
-    grid.replaceChildren(buildEmpty('暂无结果', '选择或粘贴一张查询图开始检索'));
+    grid.replaceChildren(buildEmpty(hint.title, hint.note));
     return;
   }
   if (result.indexEmpty) {
@@ -551,18 +796,27 @@ const renderResults = (result) => {
     return;
   }
   if (result.items.length === 0) {
-    grid.replaceChildren(buildEmpty('无命中', '降低最低分后重试'));
+    grid.replaceChildren(buildEmpty('无命中', '降低最低阈值后重试'));
     return;
   }
 
   const head = document.createElement('div');
   head.className = 'result-head';
-  const parts = [
-    `阈值 ${result.threshold}`,
-    `候选 ${result.candidates}`,
-    `命中 ${result.items.length}`,
-    `耗时 ${result.elapsedMs}ms`
-  ];
+  const parts =
+    mode === 'text'
+      ? [
+          `阈值 ${result.threshold}`,
+          `候选 ${result.candidates}`,
+          `命中 ${result.items.length}`,
+          `查询词 ${result.terms}`,
+          `耗时 ${result.elapsedMs}ms`
+        ]
+      : [
+          `阈值 ${result.threshold}`,
+          `候选 ${result.candidates}`,
+          `命中 ${result.items.length}`,
+          `耗时 ${result.elapsedMs}ms`
+        ];
   for (const text of parts) {
     const span = document.createElement('span');
     span.textContent = text;
@@ -572,6 +826,12 @@ const renderResults = (result) => {
     const note = document.createElement('span');
     note.className = 'result-weak';
     note.textContent = '当前无命中：无严格大于阈值的结果，仅显示分数相对较高的至多3张';
+    head.append(note);
+  }
+  if (mode === 'text' && result.skippedNoText > 0) {
+    const note = document.createElement('span');
+    note.className = 'result-weak result-description-note';
+    note.textContent = `另有 ${result.skippedNoText} 张图片没有填写描述，不参与文搜图`;
     head.append(note);
   }
 
@@ -601,10 +861,29 @@ const renderResults = (result) => {
 
     const meta = document.createElement('div');
     meta.className = 'tile-meta';
-    const dims = item.width && item.height ? `${item.width}×${item.height}` : '\u2014';
-    meta.textContent = `${dims} \u00B7 ${item.score.toFixed(3)}`;
+    if (mode === 'text') {
+      // 文搜图没有图片尺寸可用，改成分数与覆盖率，配合下方描述说明为什么命中
+      meta.textContent = `综合 ${item.score.toFixed(3)} · 覆盖 ${Math.round(item.coverage * 100)}%`;
+    } else {
+      const dims = item.width && item.height ? `${item.width}×${item.height}` : '\u2014';
+      meta.textContent = `${dims} \u00B7 ${item.score.toFixed(3)}`;
+    }
 
     body.append(name, meta);
+
+    if (item.description) {
+      const desc = document.createElement('p');
+      desc.className = 'tile-desc-text';
+      desc.title = item.description;
+      if (mode === 'text') {
+        // 命中的词要强调出来，所以这里用 HTML；内容已先转义再包 <mark>，不会注入
+        desc.innerHTML = highlightText(item.description, item.highlight);
+      } else {
+        desc.textContent = item.description;
+      }
+      body.append(desc);
+    }
+
     tile.append(media, body);
     return tile;
   });
@@ -729,12 +1008,12 @@ const searchWithFile = async (file) => {
     showPendingResults();
     const payload = await shrinkImage(file);
     const result = await searchWithBlob(payload);
-    renderResults(result);
+    renderResults(result, 'image');
     // 参数被恢复时保留那条提示，避免被结果提示顶掉
     if (result.indexEmpty) toast(describeIndexEmpty(result), 'err');
     else if (paramsValid) toast(`命中 ${result.items.length} 张`);
   } catch (error) {
-    renderResults(null);
+    renderResults(null, 'image');
     toast(error.message, 'err');
   } finally {
     state.searching = false;
@@ -747,6 +1026,109 @@ const searchWithFile = async (file) => {
 const research = async () => {
   if ($('research-btn').disabled || !state.queryFile || state.searching) return;
   await searchWithFile(state.queryFile);
+};
+
+/* -------------------------------------------------------------- 文搜图 */
+
+const TEXT_RULES = {
+  limit: { label: '返回上限', min: 1, max: 40, integer: true },
+  minScore: { label: '最低阈值', min: 0, max: 1, integer: false }
+};
+
+const TEXT_FIELDS = [
+  ['text-limit', TEXT_RULES.limit],
+  ['text-min', TEXT_RULES.minScore]
+];
+
+const syncTextValidity = () => {
+  let invalid = false;
+  for (const [id, rule] of TEXT_FIELDS) {
+    const valid = isRangedNumber(id, rule);
+    markFieldValid(id, valid);
+    if (!valid) invalid = true;
+  }
+  state.textInvalid = invalid;
+  $('text-search-btn').disabled = invalid || state.searching;
+  return !invalid;
+};
+
+/** 校验并采用文搜图参数；不合格时回填上一次通过的值 */
+const commitTextParams = () => {
+  if (!syncTextValidity()) {
+    $('text-limit').value = state.textParams.limit;
+    $('text-min').value = state.textParams.minScore;
+    toast('参数超出范围，已恢复为上一次取值', 'err');
+    syncTextValidity();
+    return false;
+  }
+  state.textParams = {
+    limit: readRangedNumber('text-limit', TEXT_RULES.limit),
+    minScore: readRangedNumber('text-min', TEXT_RULES.minScore)
+  };
+  return true;
+};
+
+const resetTextParams = () => {
+  $('text-limit').value = '';
+  $('text-min').value = '';
+  state.textParams = { limit: '', minScore: '' };
+  syncTextValidity();
+};
+
+const readTextParams = () => {
+  const { limit, minScore } = state.textParams;
+  return {
+    limit: limit === '' ? undefined : Number.parseInt(limit, 10),
+    minScore: minScore === '' ? undefined : Number.parseFloat(minScore)
+  };
+};
+
+/** 文搜图：文字 → 文本向量 → 比对每张图的描述向量 */
+const searchByText = async () => {
+  if (state.searching) return;
+  const paramsValid = commitTextParams();
+  const text = $('text-query').value.trim();
+  if (!text) {
+    toast('先输入一段查询文字', 'err');
+    return;
+  }
+
+  state.textQuery = text;
+  state.searching = true;
+  syncTextValidity();
+  syncResearchButton();
+  try {
+    const grid = $('result-grid');
+    grid.replaceChildren(buildEmpty('检索中', '正在编码查询文字并比对描述'));
+    const result = await pixseek.searchText({ text, ...readTextParams() });
+    renderResults(result, 'text');
+    if (result.indexEmpty) toast(describeIndexEmpty(result), 'err');
+    else if (paramsValid) toast(`命中 ${result.items.length} 张`);
+  } catch (error) {
+    renderResults(null, 'text');
+    toast(error.message, 'err');
+  } finally {
+    state.searching = false;
+    syncTextValidity();
+    syncResearchButton();
+  }
+};
+
+/** 切换「以图搜图 / 文搜图」：两套控件互斥显示，结果区共用 */
+const switchMode = (mode) => {
+  if (!EMPTY_HINT[mode]) return;
+  const changed = mode !== state.mode;
+  state.mode = mode;
+  for (const key of ['image', 'text']) {
+    const button = $(`mode-${key}`);
+    const bar = $(`search-bar-${key}`);
+    const active = key === mode;
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+    button.classList.toggle('is-active', active);
+    bar.classList.toggle('hidden', !active);
+  }
+  if (changed) renderResults(null, mode);
+  if (mode === 'text') $('text-query').focus({ preventScroll: true });
 };
 
 /* ---------------------------------------------------------------- 剪贴板 */
@@ -859,10 +1241,9 @@ const bindEvents = () => {
 
   $('upload-input').addEventListener('change', async (event) => {
     const input = event.target;
-    // 先把 FileList 复制成数组：置空 input.value 会同步清空原来的 FileList
     const files = Array.from(input.files ?? []);
     input.value = '';
-    await uploadFiles(files);
+    stageFiles(files);
   });
 
   $('query-input').addEventListener('change', async (event) => {
@@ -877,9 +1258,31 @@ const bindEvents = () => {
   $('gen-reset').addEventListener('click', resetGenerateFields);
   syncResearchButton();
 
-  // 搜索页支持直接 Ctrl+V：粘贴事件自带的图片优先，拿不到再退回读剪贴板
+  $('mode-image').addEventListener('click', () => switchMode('image'));
+  $('mode-text').addEventListener('click', () => switchMode('text'));
+  $('text-search-btn').addEventListener('click', searchByText);
+  $('text-clear-btn').addEventListener('click', () => {
+    $('text-query').value = '';
+    state.textQuery = '';
+    renderResults(null, 'text');
+    $('text-query').focus();
+  });
+  $('text-reset').addEventListener('click', resetTextParams);
+  $('pending-submit').addEventListener('click', uploadPendingFiles);
+  $('pending-clear').addEventListener('click', clearPendingUploads);
+  $('upload-desc').addEventListener('input', syncDescCounter);
+  $('upload-desc-clear').addEventListener('click', () => {
+    $('upload-desc').value = '';
+    syncDescCounter();
+    $('upload-desc').focus();
+  });
+  renderPendingUploads();
+  syncDescCounter();
+
+  // 搜索页支持直接 Ctrl+V：只在以图搜图模式下抓图片，
+  // 文搜图模式下输入框里粘贴文字必须交给浏览器自己处理
   window.addEventListener('paste', async (event) => {
-    if (state.tab !== 'search') return;
+    if (state.tab !== 'search' || state.mode !== 'image') return;
     const file = clipboardImageFromEvent(event);
     if (file) {
       event.preventDefault();
@@ -912,8 +1315,21 @@ const bindEvents = () => {
     $(id).addEventListener('input', syncSearchValidity);
     $(id).addEventListener('change', syncSearchValidity);
   }
+  for (const [id] of TEXT_FIELDS) {
+    $(id).addEventListener('input', syncTextValidity);
+    $(id).addEventListener('change', syncTextValidity);
+  }
   syncGenerateValidity();
   syncSearchValidity();
+  syncTextValidity();
+
+  // 查询文字支持回车提交（Ctrl+Enter / Cmd+Enter），普通回车留给换行
+  $('text-query').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      searchByText();
+    }
+  });
 
   window.addEventListener('hashchange', () => {
     const next = location.hash.replace('#', '');
@@ -921,7 +1337,7 @@ const bindEvents = () => {
   });
 
   bindDropZone('image-grid', async (files) => {
-    if (files && files.length > 0) await uploadFiles(files);
+    stageFiles(files);
   });
 
   bindDropZone('query-preview', async (files) => {
@@ -935,8 +1351,10 @@ const boot = async () => {
   bindEvents();
   const fromHash = location.hash.replace('#', '');
   switchTab(TABS.includes(fromHash) ? fromHash : 'library');
+  switchMode('image');
   try {
     await refresh();
+    renderResults(null, state.mode);
     await resumeIndexProgress();
   } catch (error) {
     toast(`初始化失败：${error.message}`, 'err');

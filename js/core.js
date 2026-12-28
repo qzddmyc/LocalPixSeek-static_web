@@ -22,6 +22,18 @@ import {
   errorText
 } from './encoder.js';
 
+import {
+  TEXT_ENCODER_CONFIG,
+  TEXT_ENCODER_ID,
+  TEXT_DIM,
+  TEXT_MAX_CHARS,
+  normalizeDisplay,
+  encodeText,
+  textSignature,
+  scoreTextPair,
+  matchedTerms
+} from './textencoder.js';
+
 import { images as imageStore, index as indexStore } from './storage.js';
 
 /* ------------------------------------------------------------------ 常量 */
@@ -31,6 +43,18 @@ const INDEX_SCHEMA = 1;
 
 /** 检索默认参数 */
 const SEARCH_DEFAULTS = { limit: 12, minScore: 0.55 };
+
+/**
+ * 文搜图的默认参数。
+ *
+ * 文本向量的余弦结构与图片不同（同一句话几乎完全重合、不同描述多为 0.1–0.4），
+ * 因此阈值单独标定，不与图搜图的 0.55 共用。
+ */
+const TEXT_SEARCH_DEFAULTS = { limit: 12, minScore: 0.32 };
+
+/** 两份索引文档的主键：图片向量与描述文本向量各占一份 */
+const IMAGE_INDEX_KEY = indexStore.keys.images;
+const TEXT_INDEX_KEY = indexStore.keys.text;
 
 /** 单张图片体积上限（字节） */
 const DEFAULT_MAX_BYTES = 30 * 1024 * 1024;
@@ -96,6 +120,12 @@ const cosine = (left, right) => {
   }
   if (normLeft === 0 || normRight === 0) return 0;
   return dot / (Math.sqrt(normLeft) * Math.sqrt(normRight));
+};
+
+const normOfVector = (vector) => {
+  let sum = 0;
+  for (let index = 0; index < vector.length; index += 1) sum += vector[index] * vector[index];
+  return Math.sqrt(sum);
 };
 
 /** 确定性的 PRNG（mulberry32），保证同 seed 生成同一张图 */
@@ -257,7 +287,9 @@ const pixseek = {
   /* -------------------------------------------------------------- 元信息 */
 
   encoder: { id: ENCODER_ID, dim: VECTOR_DIM, config: ENCODER_CONFIG },
+  textEncoder: { id: TEXT_ENCODER_ID, dim: TEXT_DIM, config: TEXT_ENCODER_CONFIG, maxChars: TEXT_MAX_CHARS },
   searchDefaults: { ...SEARCH_DEFAULTS },
+  textSearchDefaults: { ...TEXT_SEARCH_DEFAULTS },
   generateLimits: { ...GENERATE_LIMITS },
   maxBytes: DEFAULT_MAX_BYTES,
   storage: { images: LIBRARY_LABEL, index: INDEX_LABEL },
@@ -303,15 +335,22 @@ const pixseek = {
     return (listed.images ?? []).slice().sort((a, b) => a.name.localeCompare(b.name));
   },
 
-  /** 读索引并校验兼容性：schema / 编码器指纹 / 维度 任一不符都返回 compatible: false */
-  async _loadIndex() {
-    const record = await indexStore.read();
-    if (!record.ok) return { exists: false, compatible: false, index: null, reason: record.error };
-    if (!record.exists) return { exists: false, compatible: false, index: null, reason: 'missing' };
-    const parsed = record.value;
-    if (!parsed || typeof parsed !== 'object') {
-      return { exists: true, compatible: false, index: null, reason: '索引文件为空' };
+  /** 读一份索引文档；不存在或读失败都归一成同一形状 */
+  async _readDoc(key) {
+    const record = await indexStore.read({ key });
+    if (!record.ok) return { exists: false, doc: null, savedAt: null, reason: record.error };
+    if (!record.exists) return { exists: false, doc: null, savedAt: null, reason: 'missing' };
+    if (!record.value || typeof record.value !== 'object') {
+      return { exists: true, doc: null, savedAt: record.savedAt, reason: '索引文件为空' };
     }
+    return { exists: true, doc: record.value, savedAt: record.savedAt, reason: null };
+  },
+
+  /** 读图片索引并校验兼容性：schema / 编码器指纹 / 维度 任一不符都返回 compatible: false */
+  async _loadIndex() {
+    const read = await pixseek._readDoc(IMAGE_INDEX_KEY);
+    if (!read.doc) return { exists: read.exists, compatible: false, index: null, reason: read.reason };
+    const parsed = read.doc;
     if (parsed.schema !== INDEX_SCHEMA) {
       return {
         exists: true,
@@ -334,6 +373,38 @@ const pixseek = {
     return { exists: true, compatible: true, index: parsed, reason: null };
   },
 
+  /**
+   * 读文本索引并校验兼容性。
+   *
+   * 文本编码器升级时只换 id，这份文档会判为不兼容并要求重建，
+   * 图片索引不受影响 —— 两份文档各自独立。
+   */
+  async _loadTextIndex() {
+    const read = await pixseek._readDoc(TEXT_INDEX_KEY);
+    if (!read.doc) return { exists: read.exists, compatible: false, index: null, reason: read.reason };
+    const parsed = read.doc;
+    if (parsed.schema !== INDEX_SCHEMA) {
+      return {
+        exists: true,
+        compatible: false,
+        index: null,
+        reason: `文本索引 schema 不匹配（${parsed.schema} ≠ ${INDEX_SCHEMA}）`
+      };
+    }
+    if (!parsed.encoder || parsed.encoder.id !== TEXT_ENCODER_ID || parsed.encoder.dim !== TEXT_DIM) {
+      return {
+        exists: true,
+        compatible: false,
+        index: null,
+        reason: `文本编码器不匹配（需要 ${TEXT_ENCODER_ID}/${TEXT_DIM} 维）`
+      };
+    }
+    if (!Array.isArray(parsed.entries)) {
+      return { exists: true, compatible: false, index: null, reason: '文本索引缺少 entries' };
+    }
+    return { exists: true, compatible: true, index: parsed, reason: null };
+  },
+
   _emptyIndex() {
     return {
       schema: INDEX_SCHEMA,
@@ -344,11 +415,52 @@ const pixseek = {
     };
   },
 
+  _emptyTextIndex() {
+    return {
+      schema: INDEX_SCHEMA,
+      encoder: { id: TEXT_ENCODER_ID, dim: TEXT_DIM, config: TEXT_ENCODER_CONFIG },
+      builtAt: null,
+      count: 0,
+      entries: []
+    };
+  },
+
   /** 写索引；存储层事务提交后才算成功 */
   async _writeIndex(nextIndex) {
-    const written = await indexStore.write({ value: nextIndex });
+    const written = await indexStore.write({ key: IMAGE_INDEX_KEY, value: nextIndex });
     if (!written.ok) throw new Error(written.error ?? '索引写入失败');
     return written;
+  },
+
+  /**
+   * 一份事务里写两份索引。
+   *
+   * 分开写会出现「图片索引是新的、文本索引还是旧的」这种半边状态，
+   * 之后单看任何一份都判断不出来，因此一律成对落盘。
+   */
+  async _writeIndexes({ images: imageDoc, text: textDoc }) {
+    const written = await indexStore.writeBatch({ docs: { [IMAGE_INDEX_KEY]: imageDoc, [TEXT_INDEX_KEY]: textDoc } });
+    if (!written.ok) throw new Error(written.error ?? '索引写入失败');
+    return written;
+  },
+
+  /**
+   * 按描述生成一条文本索引条目。
+   *
+   * 描述为空（或分词后没有有效词）时返回 null，表示这张图不该进文本索引；
+   * `norm` 是量化前的向量长度，检索时用它算查询覆盖率。
+   */
+  _textEntry({ id, description }) {
+    const encoded = encodeText(description);
+    if (encoded.empty) return null;
+    return {
+      id,
+      vector: encoded.base64,
+      norm: encoded.norm,
+      terms: encoded.unique,
+      signature: textSignature(description),
+      updatedAt: new Date().toISOString()
+    };
   },
 
   /* ---------------------------------------------------------------- 图片 */
@@ -363,14 +475,20 @@ const pixseek = {
   async images() {
     const metas = await pixseek._library();
     const loaded = await pixseek._loadIndex();
+    const textLoaded = await pixseek._loadTextIndex();
     const indexedById = new Map();
     if (loaded.compatible && loaded.index) {
       for (const entry of loaded.index.entries) indexedById.set(entry.id, entry);
+    }
+    const textById = new Map();
+    if (textLoaded.compatible && textLoaded.index) {
+      for (const entry of textLoaded.index.entries) textById.set(entry.id, entry);
     }
 
     const images = [];
     for (const meta of metas) {
       const entry = indexedById.get(meta.id);
+      const textEntry = textById.get(meta.id);
       const signature = fileSignature(meta.name, meta.bytes, meta.mtimeMs);
       const url = await pixseek._urlFor(meta.id);
       if (!url) continue;
@@ -384,7 +502,11 @@ const pixseek = {
         stale: Boolean(entry) && entry.signature !== signature,
         width: entry?.width ?? null,
         height: entry?.height ?? null,
-        format: entry?.format ?? meta.format ?? null
+        format: entry?.format ?? meta.format ?? null,
+        description: meta.description,
+        descriptionAt: meta.descriptionAt,
+        textIndexed: Boolean(textEntry),
+        textStale: Boolean(textEntry) && textEntry.signature !== textSignature(meta.description)
       });
     }
     return { ok: 1, images };
@@ -395,12 +517,13 @@ const pixseek = {
    *
    * - id 由存储层按内容哈希生成，因此「同名不同内容」会多存一张、「同内容不同名」只存一份；
    * - 扩展名跟着真实解码格式走，不信任客户端给的文件名；
-   * - 名字只作展示与排序用，重名时存储层会自动加哈希后缀。
+   * - 名字只作展示与排序用，重名时存储层会自动加哈希后缀；
+   * - 描述文本随图入库；文本索引在建立索引时生成或更新。
    *
-   * @param {{blob: Blob, name?: string, mtimeMs?: number}} [options]
-   * @returns {Promise<{ok: 0|1, id?: string, name?: string, reused?: boolean, bytes?: number, format?: string, error?: string}>}
+   * @param {{blob: Blob, name?: string, mtimeMs?: number, description?: string}} [options]
+   * @returns {Promise<{ok: 0|1, id?: string, name?: string, reused?: boolean, bytes?: number, format?: string, description?: string, error?: string}>}
    */
-  async saveImage({ blob, name, mtimeMs } = {}) {
+  async saveImage({ blob, name, mtimeMs, description } = {}) {
     try {
       if (!blob || typeof blob.arrayBuffer !== 'function') {
         throw withStatus(400, '请求里没有图片文件');
@@ -433,7 +556,8 @@ const pixseek = {
         blob,
         name: `${imageStem(name)}${ext}`,
         format,
-        mtimeMs: stamp
+        mtimeMs: stamp,
+        description: normalizeDisplay(description)
       });
       if (!saved.ok) return { ok: 0, error: saved.error ?? '保存失败' };
       return {
@@ -442,7 +566,8 @@ const pixseek = {
         name: saved.name,
         reused: saved.reused,
         bytes: saved.bytes,
-        format: saved.format ?? format
+        format: saved.format ?? format,
+        description: saved.description
       };
     } catch (error) {
       return { ok: 0, error: errorText(error) };
@@ -450,7 +575,31 @@ const pixseek = {
   },
 
   /**
-   * 删除图库里的图片；顺带把索引条目摘掉，避免孤儿条目继续被检索到。
+   * 改一张图的描述文本；文本向量在建立索引时生成或更新。
+   *
+   * 传空串（或只有空白）即清除描述，对应文本索引条目在下次建立索引时移除；
+   * 每张图只保留一份描述，再次提交即覆盖上一条。
+   *
+   * @param {{id: string, text?: string}} [options]
+   */
+  async describeImage({ id, text } = {}) {
+    try {
+      if (!id) throw withStatus(400, '缺少图片 id');
+      const written = await imageStore.setDescription({ id, text: normalizeDisplay(text) });
+      if (!written.ok) throw new Error(written.error ?? '保存描述失败');
+      return {
+        ok: 1,
+        id,
+        description: written.description,
+        changed: written.changed
+      };
+    } catch (error) {
+      return { ok: 0, error: errorText(error), id };
+    }
+  },
+
+  /**
+   * 删除图库里的图片；顺带把两份索引里对应的条目摘掉，避免孤儿条目继续被检索到。
    *
    * @param {{id: string}} [options]
    */
@@ -465,11 +614,18 @@ const pixseek = {
       if (!removed.ok) throw new Error(removed.error ?? '删除失败');
 
       const loaded = await pixseek._loadIndex();
-      if (loaded.compatible && loaded.index) {
-        const kept = loaded.index.entries.filter((entry) => entry.id !== id);
-        if (kept.length !== loaded.index.entries.length) {
-          await pixseek._writeIndex({ ...loaded.index, entries: kept, count: kept.length });
-        }
+      const textLoaded = await pixseek._loadTextIndex();
+      const imageDoc = loaded.compatible && loaded.index ? loaded.index : null;
+      const textDoc = textLoaded.compatible && textLoaded.index ? textLoaded.index : null;
+      const keptImages = imageDoc ? imageDoc.entries.filter((entry) => entry.id !== id) : [];
+      const keptTexts = textDoc ? textDoc.entries.filter((entry) => entry.id !== id) : [];
+      const imageChanged = Boolean(imageDoc) && keptImages.length !== imageDoc.entries.length;
+      const textChanged = Boolean(textDoc) && keptTexts.length !== textDoc.entries.length;
+
+      if (imageChanged || textChanged) {
+        const nextImage = { ...(imageDoc ?? pixseek._emptyIndex()), entries: keptImages, count: keptImages.length };
+        const nextText = { ...(textDoc ?? pixseek._emptyTextIndex()), entries: keptTexts, count: keptTexts.length };
+        await pixseek._writeIndexes({ images: nextImage, text: nextText });
       }
       return { ok: 1, id, name: removed.name ?? existing.image?.name ?? null, indexFile: INDEX_LABEL };
     } catch (error) {
@@ -480,10 +636,11 @@ const pixseek = {
   /* ---------------------------------------------------------------- 索引 */
 
   /**
-   * 全量重建索引（带增量复用）。
+   * 全量重建索引（带增量复用），图片与描述一次跑完。
    *
-   * 签名未变就复用已有向量，签名变了或新图才真正编码；
-   * 图库里已经删掉的图片留下的孤儿条目会被清掉。
+   * 图片签名未变就复用已有向量，签名变了或新图才真正编码；
+   * 描述签名未变也同样复用，没有描述的图不进文本索引。
+   * 两份索引在一个事务里落盘，图库里删掉的图片留下的孤儿条目会被一并清掉。
    *
    * @param {{onProgress?: (progress: {phase: string, done: number, total: number, file?: string, error?: string}) => void}} [options]
    */
@@ -493,16 +650,25 @@ const pixseek = {
 
     const metas = await pixseek._library();
     const previous = await pixseek._loadIndex();
+    const previousText = await pixseek._loadTextIndex();
     const previousById = new Map();
     if (previous.compatible && previous.index) {
       for (const entry of previous.index.entries) previousById.set(entry.id, entry);
     }
+    const previousTextById = new Map();
+    if (previousText.compatible && previousText.index) {
+      for (const entry of previousText.index.entries) previousTextById.set(entry.id, entry);
+    }
 
     const nextEntries = [];
+    const nextTextEntries = [];
     let encoded = 0;
     let reused = 0;
     let skipped = 0;
-    const total = metas.length;
+    let textEncoded = 0;
+    let textReused = 0;
+    let textSkipped = 0;
+    const total = metas.length * 2;
     report({ phase: 'scan', done: 0, total });
 
     for (let index = 0; index < metas.length; index += 1) {
@@ -510,9 +676,11 @@ const pixseek = {
       const id = meta.id;
       const name = meta.name;
       const blob = await imageStore.getBlob({ id }).then((got) => (got.ok && got.exists ? got.blob : null));
+      const stepBase = index * 2;
       if (!blob) {
         skipped += 1;
-        report({ phase: 'skip', done: index + 1, total, file: name });
+        textSkipped += 1;
+        report({ phase: 'skip', done: stepBase + 2, total, file: name });
         continue;
       }
 
@@ -521,26 +689,42 @@ const pixseek = {
       if (cached && cached.signature === signature && typeof cached.vector === 'string') {
         nextEntries.push(cached);
         reused += 1;
-        report({ phase: 'reuse', done: index + 1, total, file: name });
-        continue;
+        report({ phase: 'reuse', done: stepBase + 1, total, file: name });
+      } else {
+        try {
+          const result = await encodeImage(blob);
+          nextEntries.push({
+            id,
+            vector: result.base64,
+            signature,
+            width: result.width,
+            height: result.height,
+            format: result.format,
+            addedAt: new Date().toISOString()
+          });
+          encoded += 1;
+          report({ phase: 'encode', done: stepBase + 1, total, file: name });
+        } catch (error) {
+          skipped += 1;
+          report({ phase: 'skip', done: stepBase + 1, total, file: name, error: errorText(error) });
+        }
       }
 
-      try {
-        const result = await encodeImage(blob);
-        nextEntries.push({
-          id,
-          vector: result.base64,
-          signature,
-          width: result.width,
-          height: result.height,
-          format: result.format,
-          addedAt: new Date().toISOString()
-        });
-        encoded += 1;
-        report({ phase: 'encode', done: index + 1, total, file: name });
-      } catch (error) {
-        skipped += 1;
-        report({ phase: 'skip', done: index + 1, total, file: name, error: errorText(error) });
+      // 描述阶段：签名命中就复用，没描述就跳过（不占文本索引位置）
+      const textSig = textSignature(meta.description);
+      const cachedText = previousTextById.get(id);
+      const textEntry = pixseek._textEntry({ id, description: meta.description });
+      if (!textEntry) {
+        textSkipped += 1;
+        report({ phase: 'text-skip', done: stepBase + 2, total, file: name });
+      } else if (cachedText && cachedText.signature === textSig && typeof cachedText.vector === 'string') {
+        nextTextEntries.push({ ...cachedText, norm: cachedText.norm ?? textEntry.norm });
+        textReused += 1;
+        report({ phase: 'text-reuse', done: stepBase + 2, total, file: name });
+      } else {
+        nextTextEntries.push(textEntry);
+        textEncoded += 1;
+        report({ phase: 'text-encode', done: stepBase + 2, total, file: name });
       }
 
       // 让出主线程：图多时页面才不会整段卡死，进度也能及时画出来
@@ -549,15 +733,25 @@ const pixseek = {
 
     const keptIds = new Set(nextEntries.map((entry) => entry.id));
     const removed = [...previousById.keys()].filter((id) => !keptIds.has(id));
+    const keptTextIds = new Set(nextTextEntries.map((entry) => entry.id));
+    const removedText = [...previousTextById.keys()].filter((id) => !keptTextIds.has(id));
 
+    const stampedAt = nextEntries.length > 0 ? new Date().toISOString() : null;
     const nextIndex = {
       schema: INDEX_SCHEMA,
       encoder: { id: ENCODER_ID, dim: VECTOR_DIM, config: ENCODER_CONFIG },
-      builtAt: nextEntries.length > 0 ? new Date().toISOString() : null,
+      builtAt: stampedAt,
       count: nextEntries.length,
       entries: nextEntries
     };
-    await pixseek._writeIndex(nextIndex);
+    const nextTextIndex = {
+      schema: INDEX_SCHEMA,
+      encoder: { id: TEXT_ENCODER_ID, dim: TEXT_DIM, config: TEXT_ENCODER_CONFIG },
+      builtAt: nextTextEntries.length > 0 ? new Date().toISOString() : null,
+      count: nextTextEntries.length,
+      entries: nextTextEntries
+    };
+    await pixseek._writeIndexes({ images: nextIndex, text: nextTextIndex });
     report({ phase: 'done', done: total, total });
 
     return {
@@ -567,9 +761,15 @@ const pixseek = {
       reused,
       skipped,
       removed,
+      textCount: nextTextEntries.length,
+      textEncoded,
+      textReused,
+      textSkipped,
+      removedText,
       elapsedMs: Date.now() - startedAt,
       builtAt: nextIndex.builtAt,
-      encoder: ENCODER_ID
+      encoder: ENCODER_ID,
+      textEncoder: TEXT_ENCODER_ID
     };
   },
 
@@ -601,9 +801,16 @@ const pixseek = {
       const entries = base.entries.filter((item) => item.id !== id);
       entries.push(entry);
       entries.sort((a, b) => a.id.localeCompare(b.id));
-      const nextIndex = { ...base, count: entries.length, entries, builtAt: new Date().toISOString() };
+
+      const stamp = new Date().toISOString();
+      const nextIndex = { ...base, count: entries.length, entries, builtAt: stamp };
       await pixseek._writeIndex(nextIndex);
-      return { ok: 1, id, name: meta.name, count: entries.length };
+      return {
+        ok: 1,
+        id,
+        name: meta.name,
+        count: entries.length
+      };
     } catch (error) {
       return { ok: 0, error: errorText(error), id };
     }
@@ -675,13 +882,12 @@ const pixseek = {
   /* ---------------------------------------------------------------- 检索 */
 
   /**
-   * 相对阈值：绝对下限 0.55，加上「均值 + 0.6 × (最高分 − 均值)」的抬升。
+   * 相对阈值：最低分 minScore，加上「均值 + 0.6 × (最高分 − 均值)」的抬升。
    *
-   * 即使全库都比较像，也只有明显更接近的结果能过线；
-   * 同时避免只有一个结果时阈值被自身抬高。
+   * 单个候选没有可比较的分布，直接使用 minScore，避免阈值等于唯一分数。
    */
   relativeThreshold(scores, minScore = SEARCH_DEFAULTS.minScore) {
-    if (scores.length === 0) return minScore;
+    if (scores.length < 2) return minScore;
     let sum = 0;
     let max = -Infinity;
     for (const score of scores) {
@@ -773,7 +979,8 @@ const pixseek = {
         width: item.width,
         height: item.height,
         weak,
-        url
+        url,
+        description: meta.description
       });
     }
 
@@ -787,28 +994,170 @@ const pixseek = {
     };
   },
 
+  /**
+   * 按文字检索：查询文字编码成向量，与每张图的描述向量比对。
+   *
+   * 只和描述比，不和图片向量比 —— 两个编码器不共享向量空间。
+   * 打分是「余弦 + 查询覆盖率」的综合分，因此描述里出现查询词（哪怕是长句中的一部分）
+   * 就能拿到较高分，长描述也不会把短查询稀释掉。
+   *
+   * @param {{text: string, limit?: number, minScore?: number}} [options]
+   */
+  async searchText({ text, limit, minScore } = {}) {
+    const startedAt = Date.now();
+    const query = encodeText(text);
+    if (query.empty) throw withStatus(400, '查询文字里没有可用于匹配的词');
+
+    const takeLimit = clampInt(
+      typeof limit === 'number' && Number.isFinite(limit) ? limit : TEXT_SEARCH_DEFAULTS.limit,
+      1,
+      40
+    );
+    const thresholdBase =
+      typeof minScore === 'number' && Number.isFinite(minScore) ? minScore : TEXT_SEARCH_DEFAULTS.minScore;
+
+    const loaded = await pixseek._loadTextIndex();
+    const metas = await pixseek._library();
+    const metaById = new Map();
+    let skippedNoText = 0;
+    for (const meta of metas) {
+      metaById.set(meta.id, meta);
+      if (!meta.description) skippedNoText += 1;
+    }
+
+    if (!loaded.compatible || !loaded.index || loaded.index.entries.length === 0) {
+      return {
+        indexEmpty: true,
+        items: [],
+        threshold: null,
+        candidates: 0,
+        emptyReason: 'text-index',
+        skippedNoText,
+        elapsedMs: Date.now() - startedAt,
+        reason: loaded.compatible
+          ? metas.some((meta) => meta.description)
+            ? '描述已保存，请先生成索引'
+            : '还没有任何图片填写了描述'
+          : loaded.reason
+      };
+    }
+
+    const scored = [];
+    for (const entry of loaded.index.entries) {
+      const meta = metaById.get(entry.id);
+      if (!meta) continue;
+      if (entry.signature !== textSignature(meta.description)) continue;
+      const vector = dequantizeVector(entry.vector);
+      if (vector.length === 0) continue;
+      const cos = cosine(query.vector, vector);
+      const { coverage, score } = scoreTextPair({
+        cos,
+        queryNorm: query.norm,
+        docNorm: Number(entry.norm ?? 0) || normOfVector(vector)
+      });
+      scored.push({
+        id: entry.id,
+        cos,
+        coverage,
+        score,
+        width: null,
+        height: null,
+        description: meta.description
+      });
+    }
+
+    if (scored.length === 0) {
+      return {
+        indexEmpty: true,
+        items: [],
+        threshold: null,
+        candidates: 0,
+        emptyReason: 'text-index',
+        skippedNoText,
+        elapsedMs: Date.now() - startedAt,
+        reason: '没有可用的文本索引，请重新生成索引'
+      };
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const threshold = pixseek.relativeThreshold(scored.map((item) => item.score), thresholdBase);
+    let hits = scored.filter((item) => item.score > threshold);
+    let weak = false;
+    if (hits.length === 0) {
+      hits = scored.slice(0, 3);
+      weak = true;
+    }
+
+    const picked = [];
+    for (const item of hits.slice(0, takeLimit)) {
+      const meta = metaById.get(item.id);
+      if (!meta) continue;
+      const url = await pixseek._urlFor(item.id);
+      if (!url) continue;
+      picked.push({
+        id: item.id,
+        name: meta.name,
+        description: item.description,
+        highlight: matchedTerms(query.terms, item.description),
+        score: Number(item.score.toFixed(4)),
+        cos: Number(item.cos.toFixed(4)),
+        coverage: Number(item.coverage.toFixed(4)),
+        width: item.width,
+        height: item.height,
+        weak,
+        url
+      });
+    }
+
+    return {
+      indexEmpty: false,
+      items: picked,
+      threshold: Number(threshold.toFixed(4)),
+      candidates: scored.length,
+      skippedNoText,
+      query: query.normalized,
+      terms: query.unique,
+      elapsedMs: Date.now() - startedAt,
+      reason: null
+    };
+  },
+
   /* ---------------------------------------------------------------- 状态 */
 
-  /** 首页要的全部状态：图库 / 索引 / 待建 / 过期 / 孤儿 */
+  /** 首页要的全部状态：图库 / 索引 / 文本索引 / 待建 / 过期 / 孤儿 */
   async status() {
     const metas = await pixseek._library();
     const loaded = await pixseek._loadIndex();
+    const textLoaded = await pixseek._loadTextIndex();
     const entryById = new Map();
     if (loaded.compatible && loaded.index) {
       for (const entry of loaded.index.entries) entryById.set(entry.id, entry);
     }
+    const textEntryById = new Map();
+    if (textLoaded.compatible && textLoaded.index) {
+      for (const entry of textLoaded.index.entries) textEntryById.set(entry.id, entry);
+    }
     const libraryIds = new Set(metas.map((meta) => meta.id));
     const orphan = [...entryById.keys()].filter((id) => !libraryIds.has(id));
+    const orphanText = [...textEntryById.keys()].filter((id) => !libraryIds.has(id));
 
     const images = metas.map((meta) => {
       const entry = entryById.get(meta.id);
+      const textEntry = textEntryById.get(meta.id);
       return {
         id: meta.id,
         name: meta.name,
         indexed: Boolean(entry),
-        stale: Boolean(entry) && entry.signature !== fileSignature(meta.name, meta.bytes, meta.mtimeMs)
+        stale: Boolean(entry) && entry.signature !== fileSignature(meta.name, meta.bytes, meta.mtimeMs),
+        hasDescription: Boolean(meta.description),
+        textIndexed: Boolean(textEntry),
+        textStale: Boolean(textEntry) && textEntry.signature !== textSignature(meta.description)
       };
     });
+
+    const described = images.filter((image) => image.hasDescription);
+    const textPending = described.filter((image) => !image.textIndexed).length;
+    const textStale = described.filter((image) => image.textStale).length;
 
     return {
       library: {
@@ -816,6 +1165,8 @@ const pixseek = {
         indexed: images.filter((image) => image.indexed && !image.stale).length,
         pending: images.filter((image) => !image.indexed).length,
         stale: images.filter((image) => image.stale).length,
+        described: described.length,
+        undescribed: images.length - described.length,
         dir: LIBRARY_LABEL
       },
       index: {
@@ -828,9 +1179,25 @@ const pixseek = {
         dim: VECTOR_DIM,
         file: INDEX_LABEL
       },
+      text: {
+        exists: textLoaded.exists,
+        compatible: textLoaded.compatible,
+        reason: textLoaded.reason,
+        count: textLoaded.compatible && textLoaded.index ? textLoaded.index.count : 0,
+        builtAt: textLoaded.compatible && textLoaded.index ? textLoaded.index.builtAt : null,
+        pending: textPending,
+        stale: textStale,
+        encoder: TEXT_ENCODER_ID,
+        dim: TEXT_DIM,
+        maxChars: TEXT_MAX_CHARS,
+        file: INDEX_LABEL
+      },
       orphan,
+      orphanText,
       encoder: { id: ENCODER_ID, dim: VECTOR_DIM, config: ENCODER_CONFIG },
+      textEncoder: { id: TEXT_ENCODER_ID, dim: TEXT_DIM, config: TEXT_ENCODER_CONFIG },
       search: { ...SEARCH_DEFAULTS },
+      textSearch: { ...TEXT_SEARCH_DEFAULTS },
       job: pixseek._snapshotJob()
     };
   },
@@ -843,9 +1210,9 @@ const pixseek = {
    * 传同一个 seed / hue 就能复现同一张图，方便反复验证「检索是否命中」；
    * 同参数的图内容一致，存储层按哈希判重时会直接复用已有记录。
    *
-   * @param {{seed?: number, hue?: number, size?: number}} [options] 留空即随机；非整数或越界抛 400
+   * @param {{seed?: number, hue?: number, size?: number, description?: string}} [options] 留空即随机；非整数或越界抛 400
    */
-  async generateTestImage({ seed, hue, size } = {}) {
+  async generateTestImage({ seed, hue, size, description } = {}) {
     try {
       const resolvedSeed = normalizeSeed(seed);
       const resolvedHue = normalizeHue(hue);
@@ -856,7 +1223,8 @@ const pixseek = {
         blob,
         name: `generated-${hex8(resolvedSeed)}-${resolvedHue}.png`,
         format: 'png',
-        mtimeMs: Date.now()
+        mtimeMs: Date.now(),
+        description: normalizeDisplay(description)
       });
       if (!saved.ok) return { ok: 0, error: saved.error ?? '保存失败' };
       return {
@@ -866,7 +1234,8 @@ const pixseek = {
         seed: resolvedSeed,
         hue: resolvedHue,
         size: resolvedSize,
-        reused: saved.reused
+        reused: saved.reused,
+        description: saved.description
       };
     } catch (error) {
       return { ok: 0, error: errorText(error) };
@@ -878,22 +1247,35 @@ const pixseek = {
   /** 清空整个库（调试用；页面默认不调用） */
   async clearAll() {
     const cleared = await imageStore.clear();
-    if (!cleared.ok) return { ok: 0, error: cleared.error, images: false, index: false };
-    const dropped = await indexStore.clear();
-    return { ok: dropped.ok, removed: cleared.removed, images: true, index: dropped.ok === 1 };
+    if (!cleared.ok) return { ok: 0, error: cleared.error, images: false, index: false, text: false };
+    const droppedImages = await indexStore.clear({ key: IMAGE_INDEX_KEY });
+    const droppedText = await indexStore.clear({ key: TEXT_INDEX_KEY });
+    return {
+      ok: droppedImages.ok && droppedText.ok ? 1 : 0,
+      removed: cleared.removed,
+      images: true,
+      index: droppedImages.ok === 1,
+      text: droppedText.ok === 1
+    };
   }
 };
 
 export {
   INDEX_SCHEMA,
   SEARCH_DEFAULTS,
+  TEXT_SEARCH_DEFAULTS,
   DEFAULT_MAX_BYTES,
   GENERATE_LIMITS,
   MAX_INPUT_PIXELS,
   ENCODER_CONFIG,
   ENCODER_ID,
   VECTOR_DIM,
+  TEXT_ENCODER_CONFIG,
+  TEXT_ENCODER_ID,
+  TEXT_DIM,
+  TEXT_MAX_CHARS,
   fileSignature,
+  textSignature,
   imageStem,
   cosine,
   mulberry32,

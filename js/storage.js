@@ -34,8 +34,16 @@ const STORES = {
 /** 图片表的唯一索引：同名图片只允许一条记录，靠后缀区分 */
 const BY_NAME = 'byName';
 
-/** 索引文档的单例主键 */
-const INDEX_KEY = 'index';
+/**
+ * 索引文档的主键。
+ *
+ * 索引对象按 key 读写，图片索引与文本索引因此各占一条记录、互不干扰；
+ * 两者共用 `index` 这个 store，换后端时也只需保证「按 key 存一份文档」。
+ */
+const INDEX_KEYS = { images: 'index', text: 'text-index' };
+
+/** 默认主键，就是图片索引 */
+const DEFAULT_INDEX_KEY = INDEX_KEYS.images;
 
 /** 界面上展示的存储位置，由两个对象各自提供 */
 const LABELS = {
@@ -211,7 +219,10 @@ const normalizeMeta = (record) => ({
   bytes: Number(record.bytes ?? 0),
   mtimeMs: Number(record.mtimeMs ?? 0),
   format: record.format ?? null,
-  addedAt: record.addedAt ?? null
+  addedAt: record.addedAt ?? null,
+  /** 字符串描述，供文搜图使用；空串与 null 都视为「没有描述」 */
+  description: record.description ?? '',
+  descriptionAt: record.descriptionAt ?? null
 });
 
 const readAllMetas = async () => {
@@ -270,10 +281,11 @@ const images = {
   /**
    * 存一张图。
    *
-   * @param {{blob: Blob, name?: string, format?: string, mtimeMs?: number}} [options]
-   * @returns {Promise<{ok: 0|1, exists: boolean, reused: boolean, id: string, name: string, bytes: number, format: string|null, error?: string}>}
+   * @param {{blob: Blob, name?: string, format?: string, mtimeMs?: number, description?: string}} [options]
+   * @returns {Promise<{ok: 0|1, exists: boolean, reused: boolean, id: string, name: string, bytes: number, format: string|null, description: string, descriptionChanged: boolean, error?: string}>}
    */
-  async add({ blob, name, format = null, mtimeMs } = {}) {
+  async add({ blob, name, format = null, mtimeMs, description = '' } = {}) {
+    const text = String(description ?? '').trim();
     try {
       if (!blob || typeof blob.arrayBuffer !== 'function') throw new Error('缺少图片数据');
       const id = await hashBlob(blob);
@@ -282,6 +294,17 @@ const images = {
 
       const existing = await readMeta(id);
       if (existing) {
+        // 已经存过的图：内容不变，只是这次带来了新描述就覆盖旧的（重传同一张图时不需要重填）
+        const changed = text !== '' && text !== existing.description;
+        if (changed) {
+          await withTransaction([STORES.images], 'readwrite', (tx) => {
+            tx.objectStore(STORES.images).put({
+              ...existing,
+              description: text,
+              descriptionAt: new Date().toISOString()
+            });
+          });
+        }
         return {
           ok: 1,
           exists: true,
@@ -289,7 +312,9 @@ const images = {
           id,
           name: existing.name,
           bytes: existing.bytes,
-          format: existing.format
+          format: existing.format,
+          description: changed ? text : existing.description,
+          descriptionChanged: changed
         };
       }
 
@@ -303,12 +328,24 @@ const images = {
               bytes,
               mtimeMs: stamp,
               format,
-              addedAt: new Date().toISOString()
+              addedAt: new Date().toISOString(),
+              description: text,
+              descriptionAt: text ? new Date().toISOString() : null
             });
             tx.objectStore(STORES.blobs).put({ id, blob });
           });
           forgetUrl(id);
-          return { ok: 1, exists: false, reused: false, id, name: candidate, bytes, format };
+          return {
+            ok: 1,
+            exists: false,
+            reused: false,
+            id,
+            name: candidate,
+            bytes,
+            format,
+            description: text,
+            descriptionChanged: text !== ''
+          };
         } catch (error) {
           // 同名冲突 → 换一个候选名再试；其他错误直接抛出去
           if (!isNameConflict(error)) throw error;
@@ -317,14 +354,52 @@ const images = {
       }
       throw lastError ?? new Error('文件名冲突过多，请换一个名字再试');
     } catch (error) {
-      return fail(error, { exists: false, reused: false, id: null, name: null, bytes: 0, format: null });
+      return fail(error, {
+        exists: false,
+        reused: false,
+        id: null,
+        name: null,
+        bytes: 0,
+        format: null,
+        description: text,
+        descriptionChanged: false
+      });
+    }
+  },
+
+  /**
+   * 改一张图的描述文本；传空串即清除描述。
+   *
+   * 只动元信息，不碰字节，也不碰索引 —— 文本索引由 core.js 负责同步。
+   *
+   * @param {{id: string, text?: string}} [options]
+   * @returns {Promise<{ok: 0|1, id: string, description: string, changed: boolean, error?: string}>}
+   */
+  async setDescription({ id, text = '' } = {}) {
+    const next = String(text ?? '').trim();
+    try {
+      if (!id) throw new Error('缺少图片 id');
+      const meta = await readMeta(id);
+      if (!meta) throw new Error('图片不存在');
+      const changed = next !== meta.description;
+      if (!changed) return { ok: 1, id, description: meta.description, changed: false };
+      await withTransaction([STORES.images], 'readwrite', (tx) => {
+        tx.objectStore(STORES.images).put({
+          ...meta,
+          description: next,
+          descriptionAt: next ? new Date().toISOString() : null
+        });
+      });
+      return { ok: 1, id, description: next, changed: true };
+    } catch (error) {
+      return fail(error, { id: id ?? null, description: next, changed: false });
     }
   },
 
   /**
    * 图库清单（不含字节，列图时不把每张图都读进内存）。
    *
-   * @returns {Promise<{ok: 0|1, images: Array<{id: string, name: string, bytes: number, mtimeMs: number, format: string|null, addedAt: string|null}>}>}
+   * @returns {Promise<{ok: 0|1, images: Array<{id: string, name: string, bytes: number, mtimeMs: number, format: string|null, addedAt: string|null, description: string, descriptionAt: string|null}>}>}
    */
   async list() {
     try {
@@ -456,16 +531,24 @@ const images = {
 
 /* ---------------------------------------------------------------- 索引 */
 
-/** 索引对象：整份文档读写，外界不关心它落在哪 */
+/**
+ * 索引对象：按 key 整份读写，外界不关心它落在哪。
+ *
+ * 目前有两份文档：`index`（图片向量）与 `text-index`（描述文本向量）。
+ * 两者互不依赖，可以分别重建；需要一起写入时用 `writeBatch`，一个事务里要么全成要么全败。
+ */
 const index = {
   /** 界面上展示的存储位置 */
   label: LABELS.index,
 
+  /** 已知主键，供调用方按名字取文档而不用记字面量 */
+  keys: { ...INDEX_KEYS },
+
   /** @returns {Promise<{ok: 0|1, exists: boolean, value: object|null, savedAt: number|null, error?: string}>} */
-  async read() {
+  async read({ key = DEFAULT_INDEX_KEY } = {}) {
     try {
       const record = await withTransaction([STORES.index], 'readonly', (tx, box) => {
-        const request = tx.objectStore(STORES.index).get(INDEX_KEY);
+        const request = tx.objectStore(STORES.index).get(key);
         request.onsuccess = () => {
           box.value = request.result ?? null;
         };
@@ -480,16 +563,16 @@ const index = {
   /**
    * 整份写入。
    *
-   * @param {{value: object}} [options]
+   * @param {{key?: string, value: object}} [options]
    * @returns {Promise<{ok: 0|1, savedAt: number|null, count: number, error?: string}>}
    */
-  async write({ value } = {}) {
+  async write({ key = DEFAULT_INDEX_KEY, value } = {}) {
     let savedAt = null;
     try {
       if (!value || typeof value !== 'object') throw new Error('索引内容必须是对象');
       savedAt = Date.now();
       await withTransaction([STORES.index], 'readwrite', (tx) => {
-        tx.objectStore(STORES.index).put({ id: INDEX_KEY, value, savedAt });
+        tx.objectStore(STORES.index).put({ id: key, value, savedAt });
       });
       return { ok: 1, savedAt, count: value.count ?? value.entries?.length ?? 0 };
     } catch (error) {
@@ -497,11 +580,36 @@ const index = {
     }
   },
 
-  /** 删除索引文档 */
-  async clear() {
+  /**
+   * 一次事务写多份文档：建索引时图片与文本两份都必须落盘，分开写会出现半边新半边旧的库。
+   *
+   * @param {{docs: Record<string, object>}} [options] key → 文档
+   * @returns {Promise<{ok: 0|1, savedAt: number|null, keys: string[], error?: string}>}
+   */
+  async writeBatch({ docs } = {}) {
+    let savedAt = null;
+    try {
+      const entries = Object.entries(docs ?? {});
+      if (entries.length === 0) throw new Error('没有要写入的索引文档');
+      for (const [, value] of entries) {
+        if (!value || typeof value !== 'object') throw new Error('索引内容必须是对象');
+      }
+      savedAt = Date.now();
+      await withTransaction([STORES.index], 'readwrite', (tx) => {
+        const store = tx.objectStore(STORES.index);
+        for (const [key, value] of entries) store.put({ id: key, value, savedAt });
+      });
+      return { ok: 1, savedAt, keys: entries.map(([key]) => key) };
+    } catch (error) {
+      return fail(error, { savedAt, keys: [] });
+    }
+  },
+
+  /** 删除索引文档；不传 key 时删默认那份（图片索引） */
+  async clear({ key = DEFAULT_INDEX_KEY } = {}) {
     try {
       await withTransaction([STORES.index], 'readwrite', (tx) => {
-        tx.objectStore(STORES.index).delete(INDEX_KEY);
+        tx.objectStore(STORES.index).delete(key);
       });
       return { ok: 1, removed: true };
     } catch (error) {

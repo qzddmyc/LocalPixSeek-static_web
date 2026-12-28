@@ -48,6 +48,30 @@ body {
   display: none;
 }
 
+textarea::-webkit-scrollbar {
+  display: block;
+  width: 8px;
+  height: 8px;
+}
+
+textarea::-webkit-scrollbar-thumb {
+  background: var(--line);
+}
+
+textarea::-webkit-resizer {
+  background: linear-gradient(
+    135deg,
+    transparent 45%,
+    var(--ink-muted) 45%,
+    var(--ink-muted) 52%,
+    transparent 52%,
+    transparent 68%,
+    var(--ink-muted) 68%,
+    var(--ink-muted) 75%,
+    transparent 75%
+  );
+}
+
 html {
   scrollbar-width: none;
 }
@@ -315,6 +339,11 @@ ul {
   align-self: flex-start;
 }
 
+#upload-picker.is-disabled {
+  pointer-events: none;
+  opacity: 0.4;
+}
+
 .btn-mini {
   min-height: 32px;
   padding: 0 12px;
@@ -488,6 +517,143 @@ ul {
   appearance: textfield;
 }
 
+/* 描述输入：多行文本框沿用输入框的底与描边，行高比输入框更松 */
+.field textarea {
+  min-height: 56px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--canvas-raised);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 20px;
+  letter-spacing: normal;
+  color: var(--ink);
+  overflow-x: hidden;
+  overflow-y: scroll;
+  resize: vertical;
+  transition: border-color 160ms var(--ease);
+}
+
+.field textarea:focus {
+  outline: none;
+  border-color: var(--ink-muted);
+}
+
+.field textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.field textarea::placeholder {
+  color: var(--ink-muted);
+}
+
+/* ------------------------------------------------ 上传描述（图库页） */
+
+.pending-upload {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.pending-upload.hidden {
+  display: none;
+}
+
+.pending-content {
+  display: grid;
+  grid-template-columns: 136px minmax(0, 1fr);
+  align-items: stretch;
+  gap: 16px;
+}
+
+.pending-grid {
+  min-width: 0;
+  width: 136px;
+}
+
+.pending-tile {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--canvas-raised);
+}
+
+.pending-media {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  overflow: hidden;
+  background: var(--canvas-ash);
+}
+
+.pending-media img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pending-file {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 8px 0;
+}
+
+.pending-name {
+  overflow: hidden;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-size {
+  font-family: var(--mono);
+  font-size: 9px;
+  color: var(--ink-muted);
+}
+
+.pending-tile > .btn {
+  margin: 8px;
+  align-self: flex-start;
+}
+
+.pending-desc {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pending-side {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.pending-desc .field {
+  width: 100%;
+}
+
+.pending-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.desc-field {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
 /* ---------------------------------------------------------------- 索引 */
 
 .index-stack {
@@ -613,12 +779,78 @@ ul {
 
 /* ---------------------------------------------------------------- 检索 */
 
+/* 模式切换：两个等宽按钮并排，选中态用实心色块 */
+.mode-switch {
+  display: flex;
+  gap: 8px;
+  padding: 0 0 20px;
+}
+
+.mode {
+  min-width: 96px;
+  height: 34px;
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  background: var(--canvas-raised);
+  font-family: var(--sans);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--ink-soft);
+  cursor: pointer;
+  transition: color 160ms var(--ease), border-color 160ms var(--ease),
+    background-color 160ms var(--ease);
+}
+
+.mode:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.mode.is-active {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: #ffffff;
+}
+
 .search-bar {
   display: grid;
   grid-template-columns: 160px 1fr;
   gap: 16px;
   padding: 0 0 24px;
   border-bottom: 1px solid var(--line);
+}
+
+/* .search-bar 设了 display: grid，隐藏态要更高优先级的规则才压得住 */
+.search-bar.hidden {
+  display: none;
+}
+
+/* 文搜图：左边是一大块文字输入，右边放动作与参数 */
+.search-bar-text {
+  grid-template-columns: 1fr 320px;
+  align-items: start;
+}
+
+/* 右侧按自身高度排布，避免被左侧的高输入框拉开 */
+.search-bar-text .search-side {
+  justify-content: flex-start;
+  gap: 16px;
+}
+
+.search-text-side {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.search-text-side .field textarea {
+  min-height: 128px;
+}
+
+/* .desc-field 在图库页是 flex:1 参与横向排布，这里要还原成自然高度，
+   否则它会把下方的提示文字顶到很远 */
+.search-text-side .desc-field {
+  flex: 0 0 auto;
 }
 
 /* 高度跟随左侧方图，动作按钮贴顶、参数区贴底 */
@@ -708,6 +940,11 @@ ul {
   padding-top: 24px;
 }
 
+#image-grid,
+#result-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .empty {
   grid-column: 1 / -1;
   display: flex;
@@ -741,11 +978,23 @@ ul {
   border-color: var(--ink);
 }
 
+#image-grid .tile,
+#result-grid .tile {
+  display: grid;
+  grid-template-columns: min(160px, 32%) minmax(0, 1fr);
+  align-items: start;
+}
+
 .tile-media {
   position: relative;
   aspect-ratio: 1 / 1;
   overflow: hidden;
   background: var(--canvas-ash);
+}
+
+#image-grid .tile-media,
+#result-grid .tile-media {
+  align-self: start;
 }
 
 .tile-media img {
@@ -859,6 +1108,13 @@ ul {
   border-top: 1px solid var(--line);
 }
 
+#image-grid .tile-body,
+#result-grid .tile-body {
+  min-width: 0;
+  border-top: 0;
+  border-left: 1px solid var(--line);
+}
+
 .tile-name {
   overflow: hidden;
   font-family: var(--mono);
@@ -881,9 +1137,136 @@ ul {
   white-space: nowrap;
 }
 
-.tile-actions {
+/* 图库卡片里的描述区：收起时一行截断文字 + 按钮，展开时换成文本域 */
+.tile-desc {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.desc-view {
   display: flex;
+  flex-direction: column;
+  align-items: stretch;
   gap: 8px;
+}
+
+.desc-view-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.desc-text {
+  display: -webkit-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--ink-soft);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+#image-grid .desc-text,
+#result-grid .tile-desc-text {
+  display: block;
+  overflow: visible;
+  overflow-wrap: anywhere;
+  -webkit-line-clamp: unset;
+  line-clamp: none;
+}
+
+/* 没有描述时用更浅的颜色，避免空卡片看起来像有内容 */
+.desc-text.is-empty,
+.desc-text.is-stale {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+
+.desc-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.desc-editor textarea {
+  min-height: 56px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--canvas-raised);
+  font-family: var(--sans);
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--ink);
+  overflow-x: hidden;
+  overflow-y: scroll;
+  resize: vertical;
+}
+
+.desc-editor textarea:focus {
+  outline: none;
+  border-color: var(--ink-muted);
+}
+
+.desc-counter {
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 12px;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+/* 上面对 .desc-editor / .desc-view 设了 display，隐藏态要显式压住 */
+.desc-editor.hidden,
+.desc-view.hidden {
+  display: none;
+}
+
+.desc-editor-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.desc-editor-actions .btn {
+  flex: 0 0 auto;
+  padding: 0 8px;
+}
+
+.desc-editor-buttons {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+/* 文搜图结果卡片里的描述原文，命中的词会被 <mark> 包住 */
+.tile-desc-text {
+  margin: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--ink-soft);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+#result-grid .tile-desc-text {
+  white-space: normal;
+}
+
+mark {
+  padding: 0 2px;
+  background: var(--lavender);
+  color: var(--ink);
 }
 
 .result-head {
@@ -906,6 +1289,10 @@ ul {
 .result-head .result-weak {
   flex-basis: 100%;
   color: var(--error);
+}
+
+.result-head .result-weak.result-description-note {
+  color: var(--ink);
 }
 
 /* ---------------------------------------------------------------- Toast */
@@ -958,6 +1345,11 @@ ul {
 /* -------------------------------------------------------------- 响应式 */
 
 @media (max-width: 900px) {
+  /* 变成竖排后，文搜图的右侧参数区改为整宽 */
+  .search-bar-text {
+    grid-template-columns: 1fr;
+  }
+
   .shell {
     flex-direction: column;
   }
@@ -1005,12 +1397,32 @@ ul {
 }
 
 @media (max-width: 640px) {
-  .search-bar {
+  .search-bar,
+  .search-bar-text {
     grid-template-columns: 1fr;
+  }
+
+  #image-grid,
+  #result-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .query-preview {
     max-width: 200px;
+  }
+
+  .pending-content {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+
+  .pending-grid {
+    width: min(160px, 100%);
+  }
+
+  .mode {
+    flex: 1 1 0;
+    min-width: 0;
   }
 }
 

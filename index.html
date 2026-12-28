@@ -32,7 +32,7 @@
           </button>
           <button class="tab" id="tab-search" type="button" data-tab="search">
             <span class="tab-idx">03</span>
-            <span class="tab-name">以图搜图</span>
+            <span class="tab-name">搜图</span>
           </button>
         </nav>
 
@@ -47,14 +47,41 @@
       <main class="stage">
         <section class="panel" id="panel-library">
           <div class="toolbar">
-            <label class="btn btn-primary" for="upload-input">上传图片</label>
-            <input id="upload-input" type="file" accept="image/*" multiple hidden />
+            <label class="btn btn-primary" id="upload-picker" for="upload-input">选择图片</label>
+            <input id="upload-input" type="file" accept="image/*" hidden />
             <button class="btn btn-ghost" id="refresh-btn" type="button">刷新</button>
             <span class="toolbar-meta">
               <span class="meta-key">目录</span>
               <code id="library-dir">images/</code>
             </span>
           </div>
+
+          <section class="pending-upload hidden" id="pending-upload" aria-label="待上传图片">
+            <div class="pending-content">
+              <div class="pending-grid" id="pending-grid"></div>
+              <div class="pending-side">
+                <div class="pending-desc">
+                  <label class="field">
+                    <span class="field-label">
+                      上传描述 <em class="field-range" id="desc-counter">可选 / 上限 512 字</em>
+                    </span>
+                    <textarea
+                      id="upload-desc"
+                      rows="2"
+                      maxlength="512"
+                      placeholder="例如：橘猫趴在窗台上晒太阳"
+                      disabled
+                    ></textarea>
+                  </label>
+                  <button class="btn btn-ghost btn-fit" id="upload-desc-clear" type="button" disabled>清空描述</button>
+                </div>
+                <div class="pending-actions">
+                  <button class="btn btn-ghost" id="pending-clear" type="button">取消上传</button>
+                  <button class="btn btn-primary" id="pending-submit" type="button">上传</button>
+                </div>
+              </div>
+            </div>
+          </section>
 
           <div class="gen-row">
             <div class="gen-fields">
@@ -90,9 +117,11 @@
             <div class="block">
               <ul class="kv" id="index-meta">
                 <li><span>索引文件</span><em id="index-file">&mdash;</em></li>
-                <li><span>条目数</span><em id="index-count">&mdash;</em></li>
+                <li><span>图片条目</span><em id="index-count">&mdash;</em></li>
+                <li><span>文本条目</span><em id="index-text-count">&mdash;</em></li>
                 <li><span>生成时间</span><em id="index-built">&mdash;</em></li>
-                <li><span>编码器</span><em id="index-encoder">&mdash;</em></li>
+                <li><span>图片编码器</span><em id="index-encoder">&mdash;</em></li>
+                <li><span>文本编码器</span><em id="index-text-encoder">&mdash;</em></li>
               </ul>
               <p class="note" id="index-note"></p>
             </div>
@@ -110,7 +139,16 @@
         </section>
 
         <section class="panel" id="panel-search" hidden>
-          <div class="search-bar">
+          <div class="mode-switch" role="tablist" aria-label="检索方式">
+            <button class="mode" id="mode-image" type="button" role="tab" aria-selected="true" data-mode="image">
+              以图搜图
+            </button>
+            <button class="mode" id="mode-text" type="button" role="tab" aria-selected="false" data-mode="text">
+              文搜图
+            </button>
+          </div>
+
+          <div class="search-bar" id="search-bar-image">
             <figure class="query-preview" id="query-preview">
               <span class="query-placeholder">拖入、选择或粘贴</span>
             </figure>
@@ -134,6 +172,41 @@
                 <div class="param-actions">
                   <button class="btn btn-ghost" id="search-reset" type="button">重置</button>
                   <button class="btn btn-secondary" id="research-btn" type="button" disabled>重新搜索</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="search-bar search-bar-text hidden" id="search-bar-text">
+            <div class="search-text-side">
+              <label class="field desc-field">
+                <textarea
+                  id="text-query"
+                  rows="3"
+                  maxlength="512"
+                  placeholder="例如：窗台 晒太阳 橘猫"
+                ></textarea>
+              </label>
+              <p class="note" id="text-hint"></p>
+            </div>
+            <div class="search-side">
+              <div class="search-actions">
+                <button class="btn btn-primary btn-fit" id="text-search-btn" type="button">检索描述</button>
+                <button class="btn btn-ghost btn-fit" id="text-clear-btn" type="button">清空</button>
+              </div>
+              <div class="search-params">
+                <div class="field-row">
+                  <label class="field">
+                    <span class="field-label">返回上限（张）</span>
+                    <input id="text-limit" type="number" min="1" max="40" placeholder="12" />
+                  </label>
+                  <label class="field">
+                    <span class="field-label">最低阈值</span>
+                    <input id="text-min" type="number" min="0" max="1" step="0.05" placeholder="0.32" />
+                  </label>
+                </div>
+                <div class="param-actions">
+                  <button class="btn btn-ghost" id="text-reset" type="button">重置</button>
                 </div>
               </div>
             </div>
