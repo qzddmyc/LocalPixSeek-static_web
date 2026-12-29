@@ -32,10 +32,10 @@ const SAMPLE = ENCODER_CONFIG.sample;
 /** 解码像素上限，防止解压炸弹 */
 const MAX_INPUT_PIXELS = 64 * 1024 * 1024;
 
-/** 允许入库的扩展名（真实格式由魔数嗅探，扩展名只用于列目录时过滤） */
+/** 允许入库的扩展名（真实格式由魔数嗅探，扩展名只用于校验上传文件名） */
 const LIBRARY_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.tiff', '.tif']);
 
-/** 真实格式 → 落盘扩展名 */
+/** 真实格式 → 入库时保存的扩展名 */
 const FORMAT_TO_EXT = {
   jpeg: '.jpg',
   png: '.png',

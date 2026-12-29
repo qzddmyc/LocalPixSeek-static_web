@@ -581,7 +581,7 @@ const index = {
   },
 
   /**
-   * 一次事务写多份文档：建索引时图片与文本两份都必须落盘，分开写会出现半边新半边旧的库。
+   * 一次事务写多份文档：建索引时图片与文本两份必须同时写入，分开写会出现半边新半边旧的库。
    *
    * @param {{docs: Record<string, object>}} [options] key → 文档
    * @returns {Promise<{ok: 0|1, savedAt: number|null, keys: string[], error?: string}>}

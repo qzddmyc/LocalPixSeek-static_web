@@ -341,7 +341,7 @@ const pixseek = {
     if (!record.ok) return { exists: false, doc: null, savedAt: null, reason: record.error };
     if (!record.exists) return { exists: false, doc: null, savedAt: null, reason: 'missing' };
     if (!record.value || typeof record.value !== 'object') {
-      return { exists: true, doc: null, savedAt: record.savedAt, reason: '索引文件为空' };
+      return { exists: true, doc: null, savedAt: record.savedAt, reason: '索引内容为空' };
     }
     return { exists: true, doc: record.value, savedAt: record.savedAt, reason: null };
   },
@@ -436,7 +436,7 @@ const pixseek = {
    * 一份事务里写两份索引。
    *
    * 分开写会出现「图片索引是新的、文本索引还是旧的」这种半边状态，
-   * 之后单看任何一份都判断不出来，因此一律成对落盘。
+   * 之后单看任何一份都判断不出来，因此一律成对写入。
    */
   async _writeIndexes({ images: imageDoc, text: textDoc }) {
     const written = await indexStore.writeBatch({ docs: { [IMAGE_INDEX_KEY]: imageDoc, [TEXT_INDEX_KEY]: textDoc } });
@@ -640,7 +640,7 @@ const pixseek = {
    *
    * 图片签名未变就复用已有向量，签名变了或新图才真正编码；
    * 描述签名未变也同样复用，没有描述的图不进文本索引。
-   * 两份索引在一个事务里落盘，图库里删掉的图片留下的孤儿条目会被一并清掉。
+   * 两份索引在一个事务里写入，图库里删掉的图片留下的孤儿条目会被一并清掉。
    *
    * @param {{onProgress?: (progress: {phase: string, done: number, total: number, file?: string, error?: string}) => void}} [options]
    */

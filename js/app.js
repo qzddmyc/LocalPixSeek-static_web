@@ -171,10 +171,8 @@ const renderStatus = (status) => {
   $('stat-pending').textContent = status.library.pending;
   $('stat-stale').textContent = status.library.stale;
 
-  const base = status.library.dir.split(/[\\/]/).filter(Boolean).pop() ?? 'images';
-  $('library-dir').textContent = `${base}/`;
-  const parts = status.index.file.split(/[\\/]/).filter(Boolean);
-  $('index-file').textContent = parts.slice(-2).join('/');
+  $('library-dir').textContent = status.library.dir || '—';
+  $('index-file').textContent = status.index.file || '—';
   $('index-count').textContent = status.index.count;
   $('index-text-count').textContent = `${status.text.count} / 已有描述 ${status.library.described} 张`;
   $('index-built').textContent = formatTime(status.index.builtAt);
